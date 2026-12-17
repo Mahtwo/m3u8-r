@@ -17,24 +17,119 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.sha }}
   cancel-in-progress: false
 
-env:
-  RELEASE_NOTES_PATH: .github/RELEASE_TEMPLATE.md
-
 jobs:
-  release:
-    name: Release ${{ github.ref_name }}
-    timeout-minutes: 30
-    environment: deploy
-    # Windows has nuget packages pre-installed and AOT doesn't support cross-OS (besides Android) compilation
-    runs-on: windows-latest
+  setup-release:
+    name: Setup release ${{ github.ref_name }}
+    timeout-minutes: 5
+    runs-on: ubuntu-slim
     # Sets permissions of github.token
     permissions:
       contents: write # Create release
+    env:
+      RELEASE_NOTES_PATH: .github/RELEASE_TEMPLATE.md
+    steps:
+    - name: Check if a GitHub release ${{ github.ref_name }} already exist
+      id: release-exist
+      continue-on-error: true
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        [ "$(gh release list --repo "$GITHUB_REPOSITORY" --json tagName --jq "any(.[]; .tagName == \"$GITHUB_REF_NAME\")")" = "false" ] || exit 1
+
+    - name: Checkout m3u8-r
+      if: steps.release-exist.outcome != 'failure'
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with :
+        # Setting up sparse-checkout automatically adds filter: blob:none
+        sparse-checkout: |
+          m3u8-r
+          .github
+        fetch-tags: true
+        fetch-depth: 0
+        persist-credentials: false
+
+    - name: Generate release notes
+      if: steps.release-exist.outcome != 'failure'
+      env:
+        GH_TOKEN: ${{ github.token }}
+      # Only use commits that changed m3u8-r since latest release (:/ means from repo's root)
+      # If no new changes to m3u8-r, append "None"
+      run: |
+        # There is no "number of occurences" in the pattern of --match, i.e. 1foo.2bar.3.4 would be valid
+        # Therefore this is the best pattern that can be done with future-proofing for 2 or more digits
+        version_previous="$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*' --match '[0-9]*.[0-9]*' --exclude "$GITHUB_REF_NAME")"
+        [ -z "$version_previous" ] && exit 1
+        version_previous_url="$(gh release view "$version_previous" --json url --jq '.url')"
+        changes="$(git log "refs/tags/$version_previous..$GITHUB_REF" --oneline --no-decorate -- ':/m3u8-r')"
+        {
+          echo "# Changes since [$version_previous]($version_previous_url)"
+          echo "${changes:-None}"
+        } >> "$RELEASE_NOTES_PATH"
+        cat "$RELEASE_NOTES_PATH" >> "$GITHUB_STEP_SUMMARY"
+
+    # Create a draft release and on a separate job because:
+    #   - Uploading each build directly to the release avoids transferring builds between jobs while allowing parallelization
+    #   - Uploading an asset to a non-existent release isn't possible
+    #   - Multiple draft releases to the same tag can be created
+    - name: Create GitHub draft release ${{ github.ref_name }}
+      if: steps.release-exist.outcome != 'failure'
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: gh release create "$GITHUB_REF_NAME" --latest --title "$GITHUB_REF_NAME" --draft --notes-file "$RELEASE_NOTES_PATH"
+
+  build:
+    name: Build ${{ matrix.os }}-${{ matrix.arch }}
+    needs: setup-release
+    # Per generated job, not combined across matrix
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        os: [win, android]
+        arch: [x86, x64, arm, arm64]
+        exclude:
+          - os: win
+            arch: arm
+          - os: android
+            arch: x86
+        include:
+          - os: android
+            arch: universal
+          - os: android
+            framework: net11.0-android
+          - os: win
+            framework: net11.0-windows10.0.19041.0
+    environment: deploy
+    # Windows has nuget packages pre-installed and AOT doesn't support cross-OS (besides Android) compilation
+    runs-on: windows-latest
     defaults:
       run:
         # Default shell command does not have -NonInteractive
         shell: pwsh -NonInteractive -NoProfile -Command ". '{0}'"
+    # Sets permissions of github.token
+    permissions:
+      contents: write # Upload release asset
+    env:
+      # case() not used for matrix.arch universal because it makes the line slightly too long
+      DOTNET_PUBLISH_ARGS_JSON: |
+        [
+          "m3u8-r/m3u8-r.csproj",
+          ${{ matrix.arch != 'universal' && format('"--runtime", "{0}-{1}",', matrix.os, matrix.arch) }}
+          "--output", "publish",
+          "--framework", "${{ matrix.framework }}",
+          "-p:DebuggerSupport=false",
+          "-p:DebugType=none",
+          ${{ matrix.arch == 'universal' && '"-p:RuntimeIdentifiers=\"android-arm;android-arm64;android-x64\"",' }}
+        ]
+      ASSET_FILENAME: m3u8-r_${{ github.ref_name }}_${{ matrix.arch }}.${{ case(matrix.os == 'win', '7z', 'apk') }}
     steps:
+    # GitHub Windows runners have a D: drive that is much faster than C:, temp path uses it but not NuGet
+    # More info: https://awakecoding.com/posts/speeding-up-dotnet-builds-on-windows-nuget-cache/
+    - name: Set NuGet caches to temp path
+      if: runner.os == 'Windows' && runner.environment == 'github-hosted'
+      run: |
+        "NUGET_PACKAGES=$env:RUNNER_TEMP\nuget\packages" >> $env:GITHUB_ENV
+        "NUGET_HTTP_CACHE_PATH=$env:RUNNER_TEMP\nuget\http-cache" >> $env:GITHUB_ENV
+
     - name: Checkout m3u8-r
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with :
@@ -44,92 +139,141 @@ jobs:
           m3u8-r
           Resources/Logo
           .github
-        fetch-tags: true
-        fetch-depth: 0
         persist-credentials: false
 
     - name: Import keystore
+      if: matrix.os == 'android'
       # MSBuild (dotnet publish) properties paths are relative to the project/solution file
       working-directory: m3u8-r
       env:
         KEYSTORE_FILE_BASE64 : ${{ secrets.KEYSTORE_FILE_BASE64 }}
-      # Note: The .NET working directory doesn't change when the PowerShell working directory change
+      # Note: The .NET working directory doesn't change when a PowerShell session working directory change
       run: |
         [IO.File]::WriteAllBytes('m3u8-r.keystore',[Convert]::FromBase64String($env:KEYSTORE_FILE_BASE64))
 
-    - name: Build m3u8-r
-      env:
-        KEYSTORE_KEY_ALIAS : ${{ secrets.KEYSTORE_KEY_ALIAS }}
-        KEYSTORE_KEY_PASSWORD : ${{ secrets.KEYSTORE_KEY_PASSWORD }}
-        KEYSTORE_FILE_PASSWORD : ${{ secrets.KEYSTORE_FILE_PASSWORD }}
-      # Steps don't support matrix and the overhead of transfering builds between jobs would not make them much faster
-      run: |
-        # These variables are only used to reduce lines length
-        $propertiesNoDebug  = '-p:DebuggerSupport=false', '-p:DebugType=none'
-        $propertiesKeyStore = '-p:AndroidKeyStore=true', '-p:AndroidSigningKeyStore=m3u8-r.keystore',
-                              "-p:AndroidSigningKeyAlias=$env:KEYSTORE_KEY_ALIAS", "-p:AndroidSigningKeyPass=`"$env:KEYSTORE_KEY_PASSWORD`"",
-                              "-p:AndroidSigningStorePass=`"$env:KEYSTORE_FILE_PASSWORD`""
-        $propertiesRIDs     = '-p:RuntimeIdentifiers="android-arm;android-arm64;android-x64"'
-        foreach ($arch in 'win-x86','win-x64','win-arm64') {
-          dotnet publish 'm3u8-r/m3u8-r.csproj' --runtime $arch $propertiesNoDebug --output "publish/$arch" --framework net11.0-windows10.0.19041.0
-        }
-        # While they are no recent x64 Android phones, ChromeOS devices also exist and they can install APKs
-        foreach ($arch in 'android-arm','android-arm64','android-x64') {
-          dotnet publish 'm3u8-r/m3u8-r.csproj' --runtime $arch $propertiesNoDebug $propertiesKeyStore --output "publish/$arch" --framework net11.0-android
-        }
-        # Also build an universal APK containing all supported architectures
-        dotnet publish 'm3u8-r/m3u8-r.csproj' $propertiesNoDebug $propertiesKeyStore $propertiesRIDs --output "publish/android-universal" --framework net11.0-android
+    - name: Setup .NET
+      uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+      with:
+        dotnet-version: 11.0
+        # README says it can be enabled if there is already a dotnet executable which is the case in GitHub Windows runners
+        skip-lts-prepass: true
 
-    - name: Optimize PNGs of builds
+    - name: Build (Windows)
+      if: matrix.os == 'win'
+      run: dotnet publish (ConvertFrom-Json $env:DOTNET_PUBLISH_ARGS_JSON)
+
+    - name: Build (Android)
+      if: matrix.os == 'android'
+      env:
+        DOTNET_PUBLISH_KEYSTORE_ARGS_JSON: |
+          [
+            "-p:AndroidKeyStore=true",
+            "-p:AndroidSigningKeyStore=m3u8-r.keystore",
+            "-p:AndroidSigningKeyAlias=${{ secrets.KEYSTORE_KEY_ALIAS }}",
+            "-p:AndroidSigningKeyPass=\"${{ secrets.KEYSTORE_KEY_PASSWORD }}\"",
+            "-p:AndroidSigningStorePass=\"${{ secrets.KEYSTORE_FILE_PASSWORD }}\""
+          ]
+      # ConvertFrom-Json doesn't take multiple inputs at once, e.g., ConvertFrom-Json $json1, $json2
+      run: dotnet publish ($env:DOTNET_PUBLISH_ARGS_JSON, $env:DOTNET_PUBLISH_KEYSTORE_ARGS_JSON | ConvertFrom-Json)
+
+    - name: Optimize PNGs
+      if: matrix.os == 'win'
       # Both --strip safe and --alpha impact the compression although very marginally
       run: |
         cargo install oxipng
         oxipng --opt max --strip safe --alpha --recursive publish
 
-    - name: Strip unused DLLs
-      working-directory: publish
-      # This is very hacky, but the program still works correctly (on Windows Sandbox) and it saves 50 MB!
+    - name: Remove unused DLLs
+      # x86 doesn't have any exclusive files
+      if: matrix.os == 'win' && contains(fromJSON('["x64", "arm64"]'), matrix.arch)
+      env:
+        # The files were taken by comparing a win-x86 build (which runs correctly) from other Windows builds
+        # Command to get the files exclusive to x64 and arm64, assuming publish\<win-x86|win-x64|win-arm64>\ paths:
+        # gci -Recurse -LiteralPath win-arm64,win-x64 |
+        #   where {-not (Test-Path -LiteralPath ($_ -replace 'publish\\win-(arm64|x64)\\','publish\\win-x86\\'))} |
+        #   % {$_ -replace '.*publish\\win-(arm64|x64)\\'} | select -Unique | ConvertTo-Json
+        EXCLUSIVE_X64_ARM64_JSON: |
+          [
+            "DirectML.dll",
+            "Microsoft.Asg.SemanticIndex.AiFabric.Compatibility.dll",
+            "Microsoft.Graphics.Imaging.dll",
+            "Microsoft.Graphics.ImagingInternal.ImageObjectRemover.winmd",
+            "Microsoft.Graphics.ImagingInternal.winmd",
+            "Microsoft.Graphics.Internal.Imaging.winmd",
+            "Microsoft.Windows.AI.AICapabilities.dll",
+            "Microsoft.Windows.AI.ContentModerationInternal.winmd",
+            "Microsoft.Windows.AI.ContentSafety.dll",
+            "Microsoft.Windows.AI.FoundationInternal.winmd",
+            "Microsoft.Windows.AI.GenerativeInternal.winmd",
+            "Microsoft.Windows.AI.Imaging.dll",
+            "Microsoft.Windows.AI.MachineLearning.dll",
+            "Microsoft.Windows.AI.Search.Experimental.dll",
+            "Microsoft.Windows.AI.Text.dll",
+            "Microsoft.Windows.AI.Video.dll",
+            "Microsoft.Windows.ImageCreationInternal.winmd",
+            "Microsoft.Windows.Internal.AI.ContentModeration.winmd",
+            "Microsoft.Windows.Internal.AI.Generative.winmd",
+            "Microsoft.Windows.Internal.ImageCreation.winmd",
+            "Microsoft.Windows.Internal.SemanticSearch.winmd",
+            "Microsoft.Windows.Internal.Vision.winmd",
+            "Microsoft.Windows.Private.Workloads.SessionManager.winmd",
+            "Microsoft.Windows.PrivateCommon.winmd",
+            "Microsoft.Windows.Search.dll",
+            "Microsoft.Windows.SemanticSearchInternal.winmd",
+            "Microsoft.Windows.VisionInternal.winmd",
+            "Microsoft.Windows.Workloads.dll",
+            "Microsoft.Windows.Workloads.pri",
+            "Microsoft.Windows.Workloads.Resources.dll",
+            "NPUDetect.dll",
+            "onnxruntime.dll",
+            "PerceptiveStreaming.dll",
+            "SessionHandleIPCProxyStub.dll",
+            "workloads.j32.json",
+            "workloads.json",
+            "workloads.qnn.json",
+            "Microsoft.Windows.Workloads.Resources_ec.dll",
+            "workloads.365.json",
+            "workloads.lnl.json",
+            "workloads.stx.json"
+          ]
+      # This is very hacky, but the program still works correctly on Windows Sandbox and it saves 50 MB!
       # TODO : Remove DLLs but better/safer, there is likely way more unneeded DLLs
       run: |
-        foreach ($arch in 'win-x64','win-arm64') {
-          Get-ChildItem -Recurse -LiteralPath $arch |
-            # Use the relative path to be safe against the working directory path containing architectures too
-            Where-Object {-not (Test-Path -LiteralPath (Resolve-Path -Relative -LiteralPath $_).Replace($arch,'win-x86'))} |
-            Remove-Item
-        }
+        Get-ChildItem -Recurse -LiteralPath publish |
+          Where-Object {($_ -replace '.*\\publish\\') -in (ConvertFrom-Json $env:EXCLUSIVE_X64_ARM64_JSON)} |
+          Remove-Item -Recurse
 
-    - name: Convert builds to release assets
-      working-directory: publish
+    - name: Convert build to release asset
+      env:
+        OS: ${{ matrix.os }}
       run: |
-        foreach ($arch in 'x86','x64','arm64') {
-          Move-Item -LiteralPath "win-$arch" -Destination m3u8-r
-          # -sdel deletes the files after archiving, because all folders are renamed m3u8-r
+        if ($env:OS -eq 'win') {
+          # The folder m3u8-r already exist and should not be merged with the publish folder
+          # Rename is faster than delete and there's more than enough storage space on GitHub runners
+          Rename-Item -LiteralPath m3u8-r -NewName project
+          Rename-Item -LiteralPath publish -NewName m3u8-r
           # -mx is max compression level
           # -y assume Yes on all queries, to avoid stalling (although there shouldn't be any query)
-          7z.exe a "m3u8-r_${env:GITHUB_REF_NAME}_$arch.7z" m3u8-r -sdel -mx -y
-        }
-        foreach ($arch in 'arm','arm64','x64','universal') {
-          Move-Item -Path "android-$arch\*signed*.apk" -Destination "m3u8-r_${env:GITHUB_REF_NAME}_$arch.apk"
+          7z.exe a $env:ASSET_FILENAME m3u8-r -mx -y
+        } else {
+          Move-Item -Path 'publish/*signed*.apk' -Destination $env:ASSET_FILENAME
         }
 
-    - name: Generate release notes
+    - name: Upload asset to GitHub release ${{ github.ref_name }}
       env:
         GH_TOKEN: ${{ github.token }}
-      # Only use commits that changed m3u8-r since latest release (:/ means from repo's root)
-      # If no new changes to m3u8-r, append "None"
-      run: |
-        # There is no "number of occurences" in the pattern of --match, i.e. 1foo.2bar would be valid
-        # Therefore this is the best pattern that can be done with future-proofing for 2 or more digits
-        $versionPrevious = git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*' --match '[0-9]*.[0-9]*' --exclude $env:GITHUB_REF_NAME
-        if (-not $versionPrevious) {exit 1}
-        $versionPreviousUrl = gh release view $versionPrevious --json url --jq '.url'
-        $changes = git log "refs/tags/$versionPrevious..$env:GITHUB_REF" --oneline --no-decorate -- ':/m3u8-r'
-        "# Changes since [$versionPrevious]($versionPreviousUrl)" >> $env:RELEASE_NOTES_PATH
-        # $changes is null if the git log returns nothing. Note that this wouldn't work if $changes is an empty string
-        $changes ?? 'None' >> $env:RELEASE_NOTES_PATH
-        Get-Content $env:RELEASE_NOTES_PATH >> $env:GITHUB_STEP_SUMMARY
+      run: gh release upload $env:GITHUB_REF_NAME $env:ASSET_FILENAME --clobber
 
-    - name: Create and publish GitHub release ${{ github.ref_name }}
+  publish-release:
+    name: Publish release ${{ github.ref_name }}
+    needs: build
+    timeout-minutes: 5
+    runs-on: ubuntu-slim
+    # Sets permissions of github.token
+    permissions:
+      contents: write # Publish release
+    steps:
+    - name: Publish GitHub release ${{ github.ref_name }}
       env:
         GH_TOKEN: ${{ github.token }}
-      run: gh release create $env:GITHUB_REF_NAME --latest --title "$env:GITHUB_REF_NAME" --draft=false --notes-file $env:RELEASE_NOTES_PATH './publish/*.apk' './publish/*.7z'
+      run: gh release edit "$GITHUB_REF_NAME" --draft=false
