@@ -94,6 +94,8 @@ jobs:
         include:
           - os: android
             arch: universal
+            # Include combinations are only added to original combinations (when possible) and not to other include combinations
+            framework: net11.0-android
           - os: android
             framework: net11.0-android
           - os: win
@@ -109,16 +111,18 @@ jobs:
     permissions:
       contents: write # Upload release asset
     env:
-      # case() not used for matrix.arch universal because it makes the line slightly too long
+      # case() is required (and simpler anyway) because "condition && value" returns "false" when the condition is false
       DOTNET_PUBLISH_ARGS_JSON: |
         [
           "m3u8-r/m3u8-r.csproj",
-          ${{ matrix.arch != 'universal' && format('"--runtime", "{0}-{1}",', matrix.os, matrix.arch) }}
+          ${{ case(
+            matrix.arch == 'universal', '"-p:RuntimeIdentifiers=\"android-arm;android-arm64;android-x64\"",',
+            format('"--runtime", "{0}-{1}",', matrix.os, matrix.arch)
+          ) }}
           "--output", "publish",
           "--framework", "${{ matrix.framework }}",
           "-p:DebuggerSupport=false",
-          "-p:DebugType=none",
-          ${{ matrix.arch == 'universal' && '"-p:RuntimeIdentifiers=\"android-arm;android-arm64;android-x64\"",' }}
+          "-p:DebugType=none"
         ]
       ASSET_FILENAME: m3u8-r_${{ github.ref_name }}_${{ matrix.arch }}.${{ case(matrix.os == 'win', '7z', 'apk') }}
     steps:
