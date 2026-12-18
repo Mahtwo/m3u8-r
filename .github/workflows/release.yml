@@ -138,11 +138,8 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with :
         # Setting up sparse-checkout automatically adds filter: blob:none
-        # Some SVG are symbolic links to Resources/Logo
         sparse-checkout: |
           m3u8-r
-          Resources/Logo
-          .github
         persist-credentials: false
 
     - name: Import keystore
