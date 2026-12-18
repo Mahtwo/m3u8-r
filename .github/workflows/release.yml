@@ -184,6 +184,8 @@ jobs:
       if: matrix.os == 'win'
       env:
         JOB_WORKFLOW_FILE_PATH: ${{ job.workflow_file_path }}
+        # gh release list needs a token even on public repos, unlike gh release download
+        GH_TOKEN: ${{ github.token }}
       run: |
         $oxipngVersion = '10.2.1'
         $oxipngLatestVersion = gh release list --repo oxipng/oxipng --json name,isLatest --jq '.[] | select(.isLatest) | .name'
