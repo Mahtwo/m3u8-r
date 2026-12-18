@@ -184,8 +184,17 @@ jobs:
       if: matrix.os == 'win'
       # Both --strip safe and --alpha impact the compression although very marginally
       run: |
-        cargo install oxipng
-        oxipng --opt max --strip safe --alpha --recursive publish
+        $oxipngVersion = '10.2.1'
+        $oxipngLatestVersion = gh release list --repo oxipng/oxipng --json name,isLatest --jq '.[] | select(.isLatest) | .name'
+        $filename = "oxipng-$oxipngVersion-x86_64-pc-windows-msvc.zip"
+        # Add GitHub annotation if there is a newer Oxipng version
+        if ("v$oxipngVersion" -ne $oxipngLatestVersion) {
+          $message = "This step Oxipng version v$oxipngVersion is different from latest Oxipng version v$oxipngLatestVersion"
+          Write-Output "::notice file=${{ job.workflow_file_path }},title=Oxipng version::$message"
+        }
+        gh release download "v$oxipngVersion" --repo oxipng/oxipng --pattern $filename
+        7z e $filename oxipng.exe -r -y
+        .\oxipng --opt max --strip safe --alpha --recursive publish
 
     - name: Remove unused DLLs
       # x86 doesn't have any exclusive files
@@ -258,7 +267,7 @@ jobs:
           Rename-Item -LiteralPath publish -NewName m3u8-r
           # -mx is max compression level
           # -y assume Yes on all queries, to avoid stalling (although there shouldn't be any query)
-          7z.exe a $env:ASSET_FILENAME m3u8-r -mx -y
+          7z a $env:ASSET_FILENAME m3u8-r -mx -y
         } else {
           Move-Item -Path 'publish/*signed*.apk' -Destination $env:ASSET_FILENAME
         }
