@@ -182,7 +182,8 @@ jobs:
 
     - name: Optimize PNGs
       if: matrix.os == 'win'
-      # Both --strip safe and --alpha impact the compression although very marginally
+      env:
+        JOB_WORKFLOW_FILE_PATH: ${{ job.workflow_file_path }}
       run: |
         $oxipngVersion = '10.2.1'
         $oxipngLatestVersion = gh release list --repo oxipng/oxipng --json name,isLatest --jq '.[] | select(.isLatest) | .name'
@@ -190,10 +191,11 @@ jobs:
         # Add GitHub annotation if there is a newer Oxipng version
         if ("v$oxipngVersion" -ne $oxipngLatestVersion) {
           $message = "This step Oxipng version v$oxipngVersion is different from latest Oxipng version v$oxipngLatestVersion"
-          Write-Output "::notice file=${{ job.workflow_file_path }},title=Oxipng version::$message"
+          Write-Output "::notice file=$env:JOB_WORKFLOW_FILE_PATH,title=Oxipng version::$message"
         }
         gh release download "v$oxipngVersion" --repo oxipng/oxipng --pattern $filename
         7z e $filename oxipng.exe -r -y
+        # Both --strip safe and --alpha impact the compression although very marginally
         .\oxipng --opt max --strip safe --alpha --recursive publish
 
     - name: Remove unused DLLs
